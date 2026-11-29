@@ -1,15 +1,7 @@
-import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult } from '@vault-flow/provider-api';
-import { MediaType, FileStatus, DownloadStatus } from '@vault-flow/provider-api';
-import puppeteer from 'puppeteer-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
-import type { Browser, Page } from 'puppeteer-core';
-import { writeFileSync } from 'fs';
-import { FetchItem, ApiData, getDetailUrl, getDownloadUrls } from './api';
+import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
+import { FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
+import { FetchItem, getDetailUrl, getDownloadUrls } from './api';
 import { COLLECTION_URL, unfavoritePage } from './actions';
-
-puppeteer.use(StealthPlugin());
-
-const STORAGE_KEY_COOKIES = 'cookies';
 
 function sanitizeDirName(name: string): string {
   return name
@@ -19,22 +11,37 @@ function sanitizeDirName(name: string): string {
     .trim() || 'unknown';
 }
 
+interface ParsedCookie { name: string; value: string; domain: string; path: string }
+
 export class DouyinFavoriteProvider implements VaultProvider {
   constructor() { }
 
-  private parseCookies(cookies: string): { name: string; value: string; domain: string; path: string }[] {
+  private parseCookies(cookies: string): ParsedCookie[] {
     return cookies.split(';').map(c => c.trim()).filter(Boolean).map(pair => {
       const [name, ...valueParts] = pair.split('=');
       return { name: name.trim(), value: valueParts.join('=').trim(), domain: '.douyin.com', path: '/' };
     }).filter(c => c.name && c.value);
   }
 
-  private async checkLogin(ctx: ProviderContext, browser: Browser, timeout = 60000): Promise<{ username: string; userId: string }> {
+  /**
+   * Keep the context's cookie jar and config.cookies in sync.
+   * The context is the source of truth (persisted by the core); config.cookies
+   * is seeded on first use and re-imported when the user edits it manually.
+   */
+  private async syncCookies(ctx: ProviderContext, context: BrowserContext, parsed: ParsedCookie[]): Promise<void> {
+    const cfgCookies = ((ctx.config.cookies as string) || '').trim();
+    if (!cfgCookies || parsed.length === 0) return;
+    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
+    const existing = await context.cookies('https://www.douyin.com').catch(() => []);
+    if (cfgCookies !== marker || existing.length === 0) {
+      await context.addCookies(parsed);
+    }
+  }
+
+  private async checkLogin(page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
-    let page: Page | null = null;
     try {
-      page = await browser.newPage();
-      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle2', timeout });
+      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle', timeout });
       for (let i = 0; i < 10; i++) {
         const result = await page.evaluate(() => {
           const nameEl = document.querySelector('[data-e2e="user-info"] h1')
@@ -52,8 +59,6 @@ export class DouyinFavoriteProvider implements VaultProvider {
       }
     } catch (err) {
       console.error('[douyin] checkLogin error:', (err as Error).message);
-    } finally {
-      if (page) await page.close().catch(() => { });
     }
     return { username, userId };
   }
@@ -88,7 +93,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
     const allItems: FetchItem[] = [];
     const seenIds = new Set<string>();
 
-    const handler = async (res: import('puppeteer-core').HTTPResponse) => {
+    const handler = async (res: Response) => {
       const url = res.url();
       if (!url.includes('listcollection')) return;
       try {
@@ -117,7 +122,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
 
     page.on('response', handler);
     try {
-      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle', timeout: 60000 });
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
       }
@@ -141,27 +146,23 @@ export class DouyinFavoriteProvider implements VaultProvider {
     const startTime = Date.now();
 
     const cookies = (ctx.config.cookies as string) || '';
-    const puppeteerCookies = this.parseCookies(cookies);
     const downloadPathTemplate = (ctx.config.downloadPath as string) || '{type}/{task}/{author_id}_{author}';
 
-    let browser: Browser | null = null;
     let page: Page | null = null;
     try {
-      browser = await puppeteer.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'] }) as Browser;
-      if (puppeteerCookies.length > 0) await browser.setCookie(...puppeteerCookies);
+      const context = await ctx.getBrowserContext(ctx.taskId);
+      await this.syncCookies(ctx, context, this.parseCookies(cookies));
 
-      page = await browser!.newPage();
-      await page.setViewport({ width: 1280, height: 800 });
+      page = await context.newPage();
 
-      const { username, userId: uid } = await this.checkLogin(ctx, browser!, 60000);
+      const { username, userId: uid } = await this.checkLogin(page, 60000);
       if (!username) {
         ctx.addLog('warn', 'Douyin login expired');
-        return { state: 2 as any, message: this.msg(ctx.locale, 'login_expired', 'Douyin login expired'), downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
+        return { state: TaskState.LoginExpired, message: this.msg(ctx.locale, 'login_expired', 'Douyin login expired'), downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
       }
 
       const unfavoriteWithNewPage = async (detailUrl: string): Promise<void> => {
-        const actionPage = await browser!.newPage();
-        await actionPage.setViewport({ width: 1280, height: 800 });
+        const actionPage = await context.newPage();
         try {
           await unfavoritePage(actionPage, detailUrl);
         } finally {
@@ -170,8 +171,8 @@ export class DouyinFavoriteProvider implements VaultProvider {
       };
 
       // Phase 1: Collect items
-      const items = await this.collectItems(page!);
-      await page!.close().catch(() => {});
+      const items = await this.collectItems(page);
+      await page.close().catch(() => {});
       page = null;
       ctx.addLog('info', `Collected ${items.length} items`);
 
@@ -223,7 +224,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
                 files[fi].fileSize = buffer.length;
                 files[fi].fileExpectedSize = buffer.length;
                 files[fi].url = url;
-                writeFileSync(dest, buffer);
+                ctx.fs.writeFileSync(dest, buffer as unknown as string);
                 files[fi].fileStatus = FileStatus.Success;
                 ctx.updateDownloadRecord(item.id, { files });
                 ctx.emitDownloadProgress(item.id, files);
@@ -256,15 +257,16 @@ export class DouyinFavoriteProvider implements VaultProvider {
 
       // Refresh cookies after task execution
       try {
-        const currentCookies = await browser!.cookies();
-        const cookieStr = currentCookies.map((c: any) => `${c.name}=${c.value}`).join('; ');
+        const currentCookies = await context.cookies();
+        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
         if (cookieStr) {
           ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
+          ctx.storage.set('_cookies_sync', cookieStr);
         }
       } catch (_e) { /* ignore cookie refresh errors */ }
 
       return {
-        state: 1,
+        state: TaskState.Success,
         message: 'ok',
         downloaded, failed,
         total: downloaded + failed,
@@ -272,15 +274,9 @@ export class DouyinFavoriteProvider implements VaultProvider {
       };
     } catch (err) {
       ctx.addLog('error', `Douyin task error: ${(err as Error).message}`);
-      return { state: 0, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
+      return { state: TaskState.Error, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
     } finally {
       if (page) await page.close().catch(() => { });
-      if (browser) {
-        await Promise.race([
-          browser.close(),
-          new Promise<void>(r => setTimeout(() => { try { (browser as any).process()?.kill(); } catch {} r(); }, 10000)),
-        ]).catch(() => {});
-      }
     }
   }
 }
