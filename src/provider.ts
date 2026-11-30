@@ -58,6 +58,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
       'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookie is required' },
+      'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_expired': { 'zh-CN': '抖音登录已过期', 'zh-TW': '抖音登入已過期', 'en-US': 'Douyin login expired' },
     };
     const m = messages[key];
@@ -69,7 +70,10 @@ export class DouyinFavoriteProvider implements VaultProvider {
     if (!cookies) {
       return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookie is required') };
     }
-    const taskName = (ctx.config.taskName as string) || `Task-${new Date().toISOString().slice(0, 10)}`;
+    const taskName = ((ctx.config.taskName as string) || '').trim();
+    if (!taskName) {
+      return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
     return { success: true, name: taskName };
   }
 
