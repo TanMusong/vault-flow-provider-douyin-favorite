@@ -1,5 +1,13 @@
 import { MediaType } from '@vault-flow/provider-api';
 
+export function sanitizeDirName(name: string): string {
+  return name
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.+$/, '')
+    .replace(/\s+$/, '')
+    .trim() || 'unknown';
+}
+
 export interface FetchItem {
   id: string;
   type: number;
@@ -32,7 +40,7 @@ export function getDetailUrl(item: FetchItem): string {
 
 export function getDownloadUrls(item: FetchItem): Array<{ filename: string; type: MediaType; urls: string[] }> {
   const tasks: Array<{ filename: string; type: MediaType; urls: string[] }> = [];
-  const postId = item.id;
+  const nameBase = item.desc?.trim() ? sanitizeDirName(item.desc) : item.id;
 
   switch (item.type) {
     case 0:
@@ -40,7 +48,7 @@ export function getDownloadUrls(item: FetchItem): Array<{ filename: string; type
       const video = item.video as Record<string, unknown> | null;
       const playAddr = video?.play_addr as Record<string, unknown> | undefined;
       const urlList = playAddr?.url_list as string[] | undefined;
-      tasks.push({ filename: `${postId}_0.mp4`, type: MediaType.Video, urls: urlList || [] });
+      tasks.push({ filename: `${nameBase}_0.mp4`, type: MediaType.Video, urls: urlList || [] });
       break;
     }
     case 68: {
@@ -50,14 +58,14 @@ export function getDownloadUrls(item: FetchItem): Array<{ filename: string; type
         const n = imgIdx + 1;
         const imgUrls = (img.url_list as string[]) || [];
         if (imgUrls.length > 0) {
-          tasks.push({ filename: `${postId}_${n}.webp`, type: MediaType.Image, urls: imgUrls });
+          tasks.push({ filename: `${nameBase}_${n}.webp`, type: MediaType.Image, urls: imgUrls });
         }
         const imgVideo = img.video as Record<string, unknown> | undefined;
         if (imgVideo) {
           const vidAddr = imgVideo.play_addr as Record<string, unknown> | undefined;
           const vidUrls = (vidAddr?.url_list as string[]) || [];
           if (vidUrls.length > 0) {
-            tasks.push({ filename: `${postId}_${n}.mp4`, type: MediaType.Video, urls: vidUrls });
+            tasks.push({ filename: `${nameBase}_${n}.mp4`, type: MediaType.Video, urls: vidUrls });
           }
         }
       }
@@ -68,7 +76,7 @@ export function getDownloadUrls(item: FetchItem): Array<{ filename: string; type
       const playAddr = video?.play_addr as Record<string, unknown> | undefined;
       const urlList = playAddr?.url_list as string[] | undefined;
       if (urlList && urlList.length > 0) {
-        tasks.push({ filename: `${postId}_0.mp4`, type: MediaType.Video, urls: urlList });
+        tasks.push({ filename: `${nameBase}_0.mp4`, type: MediaType.Video, urls: urlList });
       }
       break;
     }

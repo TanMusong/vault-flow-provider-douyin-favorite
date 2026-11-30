@@ -1,15 +1,7 @@
 import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
 import { FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
-import { FetchItem, getDetailUrl, getDownloadUrls } from './api';
+import { FetchItem, getDetailUrl, getDownloadUrls, sanitizeDirName } from './api';
 import { COLLECTION_URL, unfavoritePage } from './actions';
-
-function sanitizeDirName(name: string): string {
-  return name
-    .replace(/[\\/:*?"<>|]/g, '_')
-    .replace(/\.+$/, '')
-    .replace(/\s+$/, '')
-    .trim() || 'unknown';
-}
 
 interface ParsedCookie { name: string; value: string; domain: string; path: string }
 
