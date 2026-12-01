@@ -1,34 +1,11 @@
-import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, QrcodeResult, Page, Response } from '@vault-flow/provider-api';
 import { FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
 import { FetchItem, getDetailUrl, getDownloadUrls, sanitizeDirName } from './api';
 import { COLLECTION_URL, unfavoritePage } from './actions';
-
-interface ParsedCookie { name: string; value: string; domain: string; path: string }
+import { startQrcodeSession, stopQrcodeSession } from './qrcode';
 
 export class DouyinFavoriteProvider implements VaultProvider {
   constructor() { }
-
-  private parseCookies(cookies: string): ParsedCookie[] {
-    return cookies.split(';').map(c => c.trim()).filter(Boolean).map(pair => {
-      const [name, ...valueParts] = pair.split('=');
-      return { name: name.trim(), value: valueParts.join('=').trim(), domain: '.douyin.com', path: '/' };
-    }).filter(c => c.name && c.value);
-  }
-
-  /**
-   * Keep the context's cookie jar and config.cookies in sync.
-   * The context is the source of truth (persisted by the core); config.cookies
-   * is seeded on first use and re-imported when the user edits it manually.
-   */
-  private async syncCookies(ctx: ProviderContext, context: BrowserContext, parsed: ParsedCookie[]): Promise<void> {
-    const cfgCookies = ((ctx.config.cookies as string) || '').trim();
-    if (!cfgCookies || parsed.length === 0) return;
-    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
-    const existing = await context.cookies('https://www.douyin.com').catch(() => []);
-    if (cfgCookies !== marker || existing.length === 0) {
-      await context.addCookies(parsed);
-    }
-  }
 
   private async checkLogin(page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
@@ -36,16 +13,20 @@ export class DouyinFavoriteProvider implements VaultProvider {
       await page.goto(COLLECTION_URL, { waitUntil: 'networkidle', timeout });
       for (let i = 0; i < 10; i++) {
         const result = await page.evaluate(() => {
+          const loginWall = document.querySelector('#login-panel-new, #douyin-login-new-id, [id^="login-full-panel"], #douyin_login_comp_scan_title');
+          if (loginWall) return { name: '', uid: '', notLogged: true };
           const nameEl = document.querySelector('[data-e2e="user-info"] h1')
             || document.querySelector('[class*="user-info"] [class*="name"]');
           const name = (nameEl as HTMLElement | null)?.innerText?.trim() || '';
+          if (name === '未登录') return { name: '', uid: '', notLogged: true };
           let uid = '';
           const infoEl = document.querySelector('[data-e2e="user-info"]');
           const allText = (infoEl as HTMLElement | null)?.innerText || '';
           const match = allText.match(/抖音号[：:](\S+)/);
           if (match) uid = match[1];
-          return { name, uid };
+          return { name, uid, notLogged: false };
         });
+        if (result.notLogged) break;
         if (result.name) { username = result.name; userId = result.uid; break; }
         await new Promise<void>(r => setTimeout(r, 1000));
       }
@@ -57,7 +38,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
 
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
-      'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookie is required' },
+      'login_required': { 'zh-CN': '请先登录', 'zh-TW': '請先登入', 'en-US': 'Please log in first' },
       'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_expired': { 'zh-CN': '抖音登录已过期', 'zh-TW': '抖音登入已過期', 'en-US': 'Douyin login expired' },
     };
@@ -66,13 +47,19 @@ export class DouyinFavoriteProvider implements VaultProvider {
   }
 
   async addTask(ctx: ProviderContext): Promise<AddTaskResult | TaskErrorResult> {
-    const cookies = (ctx.config.cookies as string) || '';
-    if (!cookies) {
-      return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookie is required') };
-    }
     const taskName = ((ctx.config.taskName as string) || '').trim();
     if (!taskName) {
       return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
+    const context = await ctx.getBrowserContext(ctx.taskId);
+    const page = await context.newPage();
+    try {
+      const { username } = await this.checkLogin(page, 30000);
+      if (!username) {
+        return { success: false, message: this.msg(ctx.locale, 'login_required', 'Please log in first') };
+      }
+    } finally {
+      await page.close().catch(() => { });
     }
     return { success: true, name: taskName };
   }
@@ -83,6 +70,14 @@ export class DouyinFavoriteProvider implements VaultProvider {
 
   async onTaskConfigUpdate(_ctx: ProviderContext, _taskId: string): Promise<DeleteTaskResult> {
     return { success: true };
+  }
+
+  async getQrcode(ctx: ProviderContext): Promise<QrcodeResult | TaskErrorResult> {
+    return startQrcodeSession(ctx);
+  }
+
+  async cancelQrcode(ctx: ProviderContext): Promise<DeleteTaskResult | TaskErrorResult> {
+    return stopQrcodeSession(ctx.taskId);
   }
 
   private async collectItems(page: Page, maxItems = 100): Promise<FetchItem[]> {
@@ -141,13 +136,12 @@ export class DouyinFavoriteProvider implements VaultProvider {
   async executeTask(ctx: ProviderContext): Promise<ExecuteTaskResult> {
     const startTime = Date.now();
 
-    const cookies = (ctx.config.cookies as string) || '';
     const downloadPathTemplate = (ctx.config.downloadPath as string) || '{type}/{task}/{author_id}_{author}';
 
     let page: Page | null = null;
     try {
       const context = await ctx.getBrowserContext(ctx.taskId);
-      await this.syncCookies(ctx, context, this.parseCookies(cookies));
+      const cookieStr = (await context.cookies()).map(c => `${c.name}=${c.value}`).join('; ');
 
       page = await context.newPage();
 
@@ -211,7 +205,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 30000);
                 const resp = await fetch(url, {
-                  headers: { 'Cookie': cookies, 'Referer': 'https://www.douyin.com/', 'Origin': 'https://www.douyin.com' },
+                  headers: { 'Cookie': cookieStr, 'Referer': 'https://www.douyin.com/', 'Origin': 'https://www.douyin.com' },
                   signal: controller.signal,
                 });
                 clearTimeout(timeout);
@@ -250,16 +244,6 @@ export class DouyinFavoriteProvider implements VaultProvider {
         await unfavoriteWithNewPage(detailUrl);
         ctx.emitTaskProgress(i + 1, items.length);
       }
-
-      // Refresh cookies after task execution
-      try {
-        const currentCookies = await context.cookies();
-        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
-        if (cookieStr) {
-          ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
-          ctx.storage.set('_cookies_sync', cookieStr);
-        }
-      } catch (_e) { /* ignore cookie refresh errors */ }
 
       return {
         state: TaskState.Success,
