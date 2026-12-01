@@ -10,7 +10,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
   private async checkLogin(page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
     try {
-      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle', timeout });
+      await page.goto(COLLECTION_URL, { waitUntil: 'domcontentloaded', timeout });
       for (let i = 0; i < 10; i++) {
         const result = await page.evaluate(() => {
           const loginWall = document.querySelector('#login-panel-new, #douyin-login-new-id, [id^="login-full-panel"], #douyin_login_comp_scan_title');
@@ -113,7 +113,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
 
     page.on('response', handler);
     try {
-      await page.goto(COLLECTION_URL, { waitUntil: 'networkidle', timeout: 60000 });
+      await page.goto(COLLECTION_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
       }

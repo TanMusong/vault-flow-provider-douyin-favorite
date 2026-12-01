@@ -6,7 +6,7 @@ export async function unfavoritePage(page: Page, detailUrl: string): Promise<voi
   for (let retry = 0; retry < 3; retry++) {
     await new Promise<void>(r => setTimeout(r, 3000));
     try {
-      await page.goto(detailUrl, { waitUntil: 'networkidle', timeout: 30000 });
+      await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       const beforeState = await page.evaluate(() => {
         const btn = document.querySelector('[data-e2e="video-player-collect"]');
         return btn?.getAttribute('data-e2e-state') || 'none';
