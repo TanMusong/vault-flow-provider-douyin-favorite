@@ -184,6 +184,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
           failed++;
           continue;
         }
+        let saved = false;
         try {
           const files: DownloadFile[] = [];
           const vars: Record<string, string> = {
@@ -230,6 +231,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
             ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Success, stateMessage: '', files });
             ctx.addLog('info', `Downloaded: ${item.author} (${item.author_id})/${item.id} | ${files.length} files`);
             downloaded++;
+            saved = true;
           } else {
             const failedFiles = files.filter(f => f.fileStatus !== FileStatus.Success).map(f => `${f.filename}(${f.fileStatus})`).join(', ');
             ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Failed, stateMessage: `partial: ${failedFiles}`, files });
@@ -241,7 +243,11 @@ export class DouyinFavoriteProvider implements VaultProvider {
           ctx.addDownloadRecord({ id: item.id, author: item.author, authorId: String(item.author_id), desc: item.desc, state: DownloadStatus.Failed, stateMessage: (err as Error).message.slice(0, 50), files: [], dataJson: { detailUrl, raw: item.raw } });
           failed++;
         }
-        await unfavoriteWithNewPage(detailUrl);
+        // Only drop the favorite once every file is fully stored — an incomplete
+        // download must keep the item collected so nothing is lost.
+        if (saved) {
+          await unfavoriteWithNewPage(detailUrl);
+        }
         ctx.emitTaskProgress(i + 1, items.length);
       }
 
