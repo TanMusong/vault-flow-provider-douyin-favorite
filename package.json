@@ -16,6 +16,6 @@
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "@vault-flow/provider-api": "^1.0.8"
+    "@vault-flow/provider-api": "^1.0.10"
   }
 }
