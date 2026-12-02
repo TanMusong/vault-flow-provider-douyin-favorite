@@ -211,17 +211,31 @@ export class DouyinFavoriteProvider implements VaultProvider {
                 });
                 clearTimeout(timeout);
                 if (!resp.ok) continue;
-                const buffer = Buffer.from(await resp.arrayBuffer());
-                files[fi].fileSize = buffer.length;
-                files[fi].fileExpectedSize = buffer.length;
+                if (!resp.body) throw new Error('empty response body');
+                // Stream to disk chunk by chunk — buffering whole media files in
+                // memory OOM-killed the host process on small machines.
+                ctx.fs.writeFileSync(dest, new Uint8Array(0));
+                const reader = resp.body.getReader();
+                let received = 0;
+                for (; ;) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value && value.length) {
+                    ctx.fs.appendFileSync(dest, value);
+                    received += value.length;
+                  }
+                }
+                files[fi].fileSize = received;
+                files[fi].fileExpectedSize = Number(resp.headers.get('content-length')) || received;
                 files[fi].url = url;
-                ctx.fs.writeFileSync(dest, buffer as unknown as string);
                 files[fi].fileStatus = FileStatus.Success;
                 ctx.updateDownloadRecord(item.id, { files });
                 ctx.emitDownloadProgress(item.id, files);
                 return;
               } catch (_e) { /* try next url */ }
             }
+            // Drop the partial file of a failed attempt.
+            ctx.fs.writeFileSync(dest, new Uint8Array(0));
             files[fi].fileStatus = FileStatus.Failed;
             ctx.updateDownloadRecord(item.id, { files });
           }));
