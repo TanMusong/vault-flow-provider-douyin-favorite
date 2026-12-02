@@ -1,5 +1,5 @@
-import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, QrcodeResult, Page, Response } from '@vault-flow/provider-api';
-import { FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, QrcodeResult, Page, Response } from '@vault-flow/provider-api';
+import { TaskState } from '@vault-flow/provider-api';
 import { FetchItem, getDetailUrl, getDownloadUrls, sanitizeDirName } from './api';
 import { COLLECTION_URL, unfavoritePage } from './actions';
 import { startQrcodeSession, stopQrcodeSession } from './qrcode';
@@ -180,13 +180,13 @@ export class DouyinFavoriteProvider implements VaultProvider {
         const downloadUrls = getDownloadUrls(item);
         if (downloadUrls.length === 0) {
           ctx.addLog('warn', `No download URLs: ${item.id} (${item.author})`);
-          ctx.addDownloadRecord({ id: item.id, author: item.author, authorId: String(item.author_id), desc: item.desc, state: DownloadStatus.Failed, stateMessage: 'no download urls', files: [], dataJson: { detailUrl, raw: item.raw } });
+          // The download interface owns record writing (failed "no urls" record).
+          await ctx.download({ postId: item.id, author: item.author, authorId: String(item.author_id), desc: item.desc, files: [], dataJson: { detailUrl, raw: item.raw } });
           failed++;
           continue;
         }
         let saved = false;
         try {
-          const files: DownloadFile[] = [];
           const vars: Record<string, string> = {
             type: 'douyin', task: sanitizeDirName(ctx.config.taskName as string || 'default'), id: uid,
             author: sanitizeDirName(item.author || 'unknown'), author_id: String(item.author_id || 'unknown')
@@ -194,67 +194,43 @@ export class DouyinFavoriteProvider implements VaultProvider {
           const userDir = downloadPathTemplate.replace(/\{(\w+)\}/g, (_, k) => vars[k] || k);
           const fullUserDir = ctx.path.join(ctx.downloadDir, userDir);
           if (!ctx.fs.existsSync(fullUserDir)) ctx.fs.mkdirSync(fullUserDir, { recursive: true });
-          for (const dl of downloadUrls) {
-            files.push({ type: dl.type, filename: dl.filename, url: dl.urls[0] || '', fileSize: 0, fileExpectedSize: 0, fileStatus: FileStatus.Downloading });
-          }
-          ctx.addDownloadRecord({ id: item.id, author: item.author, authorId: String(item.author_id), desc: item.desc, state: DownloadStatus.Downloading, stateMessage: '', files, dataJson: { detailUrl, raw: item.raw } });
 
-          await Promise.all(downloadUrls.map(async (dl, fi) => {
-            const dest = ctx.path.join(fullUserDir, dl.filename);
-            for (const url of dl.urls) {
-              try {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 30000);
-                const resp = await fetch(url, {
-                  headers: { 'Cookie': cookieStr, 'Referer': 'https://www.douyin.com/', 'Origin': 'https://www.douyin.com' },
-                  signal: controller.signal,
-                });
-                clearTimeout(timeout);
-                if (!resp.ok) continue;
-                if (!resp.body) throw new Error('empty response body');
-                // Stream to disk chunk by chunk — buffering whole media files in
-                // memory OOM-killed the host process on small machines.
-                ctx.fs.writeFileSync(dest, new Uint8Array(0));
-                const reader = resp.body.getReader();
-                let received = 0;
-                for (; ;) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value && value.length) {
-                    ctx.fs.appendFileSync(dest, value);
-                    received += value.length;
-                  }
-                }
-                files[fi].fileSize = received;
-                files[fi].fileExpectedSize = Number(resp.headers.get('content-length')) || received;
-                files[fi].url = url;
-                files[fi].fileStatus = FileStatus.Success;
-                ctx.updateDownloadRecord(item.id, { files });
-                ctx.emitDownloadProgress(item.id, files);
-                return;
-              } catch (_e) { /* try next url */ }
+          const unsubscribe = ctx.onDownloadEvent((ev) => {
+            if (ev.type === 'error') ctx.addLog('warn', `Download failed: ${ev.filename} — ${ev.message}`);
+            else if (ev.type === 'wait') ctx.addLog('info', `Download queued: ${ev.filename}`);
+          });
+          try {
+            // All transfers run in the core (bounded concurrency, retries and
+            // record writing) — this provider only describes what to download.
+            const result = await ctx.download({
+              postId: item.id,
+              author: item.author,
+              authorId: String(item.author_id),
+              desc: item.desc,
+              files: downloadUrls.map((dl) => ({
+                type: dl.type,
+                filename: dl.filename,
+                urls: dl.urls,
+                headers: { 'Cookie': cookieStr, 'Referer': 'https://www.douyin.com/', 'Origin': 'https://www.douyin.com' },
+                savePath: ctx.path.join(fullUserDir, dl.filename),
+              })),
+              dataJson: { detailUrl, raw: item.raw },
+            });
+
+            if (result.success && result.files.length > 0) {
+              ctx.addLog('info', `Downloaded: ${item.author} (${item.author_id})/${item.id} | ${result.files.length} files`);
+              downloaded++;
+              saved = true;
+            } else {
+              const failedFiles = result.files.filter(f => !f.success).map(f => `${f.filename}(${f.error || 'failed'})`).join(', ');
+              ctx.addLog('warn', `Partial download failed: ${item.id} (${item.author}) | failed files: ${failedFiles}`);
+              failed++;
             }
-            // Drop the partial file of a failed attempt.
-            ctx.fs.writeFileSync(dest, new Uint8Array(0));
-            files[fi].fileStatus = FileStatus.Failed;
-            ctx.updateDownloadRecord(item.id, { files });
-          }));
-
-          const allSuccess = files.length > 0 && files.every(f => f.fileStatus === FileStatus.Success);
-          if (allSuccess) {
-            ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Success, stateMessage: '', files });
-            ctx.addLog('info', `Downloaded: ${item.author} (${item.author_id})/${item.id} | ${files.length} files`);
-            downloaded++;
-            saved = true;
-          } else {
-            const failedFiles = files.filter(f => f.fileStatus !== FileStatus.Success).map(f => `${f.filename}(${f.fileStatus})`).join(', ');
-            ctx.updateDownloadRecord(item.id, { state: DownloadStatus.Failed, stateMessage: `partial: ${failedFiles}`, files });
-            ctx.addLog('warn', `Partial download failed: ${item.id} (${item.author}) | failed files: ${failedFiles}`);
-            failed++;
+          } finally {
+            unsubscribe();
           }
         } catch (err) {
           ctx.addLog('error', `Download error: ${item.id} - ${(err as Error).message}`);
-          ctx.addDownloadRecord({ id: item.id, author: item.author, authorId: String(item.author_id), desc: item.desc, state: DownloadStatus.Failed, stateMessage: (err as Error).message.slice(0, 50), files: [], dataJson: { detailUrl, raw: item.raw } });
           failed++;
         }
         // Only drop the favorite once every file is fully stored — an incomplete
