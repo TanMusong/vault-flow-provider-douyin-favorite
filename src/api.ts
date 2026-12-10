@@ -40,7 +40,8 @@ export function getDetailUrl(item: FetchItem): string {
 
 export function getDownloadUrls(item: FetchItem): Array<{ filename: string; type: MediaType; urls: string[] }> {
   const tasks: Array<{ filename: string; type: MediaType; urls: string[] }> = [];
-  const nameBase = `${item.desc?.trim() ? `${sanitizeDirName(item.desc)}_` : ''}${item.id}`;
+  // The description goes into the filename — trim it so no edge whitespace is saved.
+  const nameBase = `${item.desc?.trim() ? `${sanitizeDirName(item.desc.trim())}_` : ''}${item.id}`;
 
   switch (item.type) {
     case 0:

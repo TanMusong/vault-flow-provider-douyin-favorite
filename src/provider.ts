@@ -100,7 +100,7 @@ export class DouyinFavoriteProvider implements VaultProvider {
           if (!seenIds.has(item.aweme_id)) {
             seenIds.add(item.aweme_id);
             allItems.push({
-              id: item.aweme_id, type: item.aweme_type, desc: item.desc || '',
+              id: item.aweme_id, type: item.aweme_type, desc: (item.desc || '').trim(),
               author: item.author?.nickname || '', author_id: item.author_user_id,
               video: (item.video || null) as Record<string, unknown> | null,
               images: (item.images || []) as Array<Record<string, unknown>>,
